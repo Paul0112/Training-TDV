@@ -4,10 +4,10 @@ Una iteración: 32 parches de 93x93 con flips y rotaciones -> ruido gaussiano fr
 re-muestreado cada vez) -> S=10 pasos del esquema desenrollado -> ||x_S - y||^2 sobre el estado
 final -> backward -> disyuntor de lotes -> Adam -> re-proyección de las restricciones.
 
-    uv run train.py --out runs/replica
-    uv run train.py --out runs/prueba --iterations 2000 --mode rapido
-    uv run train.py --out runs/control --guard inf        # brazo de control, sin disyuntor
-    CUDA_VISIBLE_DEVICES=1 uv run train.py --out runs/otra --seed 1     # la otra tarjeta
+    uv run train.py --out ../tdv-results/runs/replica
+    uv run train.py --out ../tdv-results/runs/prueba --iterations 2000 --mode rapido
+    uv run train.py --out ../tdv-results/runs/control --guard inf        # brazo de control, sin disyuntor
+    CUDA_VISIBLE_DEVICES=1 uv run train.py --out ../tdv-results/runs/otra --seed 1     # la otra tarjeta
 """
 
 from __future__ import annotations
@@ -22,13 +22,13 @@ import sys
 import random
 import time
 from pathlib import Path
+from tdv_paths import DATA
 
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from ddr.data import ImageDataset2D, PatchDataset2D, add_noise, add_poisson_noise
-from ddr.data3d import add_noise_ciego
+from ddr.data import ImageDataset2D, PatchDataset2D, add_noise, add_noise_ciego, add_poisson_noise
 from ddr.model import VNet2D
 from ddr.matched_noise import sample_peaks, add_matched_noise
 from ddr.training_state import atomic_save, rng_state, restore_rng, dataset_fingerprint
@@ -73,10 +73,10 @@ GUARD_RESPALDO = 250    # cada cuántas iteraciones sanas se refresca el respald
 GUARD_LIMPIAS = 3       # sanas seguidas que exige el respaldo; el hueco dentro de un evento es 1
 
 # --- DATASET ---------------------------------------------------------------------------------
-DATA_ROOT = "datasets/bsds500"
+DATA_ROOT = str(DATA / "bsds500")
 TRAIN_SPLITS = ("train", "test")   # 400 imágenes; CBSD68 vive en `val` y queda fuera
 EVAL_SPLIT = "val"
-EVAL_LIST = "datasets/bsds500/cbsd68.txt"
+EVAL_LIST = str(DATA / "bsds500/cbsd68.txt")
 CHANNELS = 3
 NOISE_SCALE = 255.0                # sigma en niveles de 8 bits
 DATA_RANGE = 1.0
@@ -144,7 +144,7 @@ def rebobina(model: torch.nn.Module, opt: torch.optim.Optimizer,
     """Vuelve pesos, momentos y ventana al respaldo: los tres son el mismo estado. El lr no."""
     model.load_state_dict(respaldo[0])
     # `load_state_dict` adopta los tensores que recibe: sin la copia, los pasos siguientes mutan el
-    # respaldo y el segundo rebobinado al mismo ya no devuelve Adam (el lazo de t1-guard-2delta-5k).
+    # respaldo y el segundo rebobinado al mismo ya no devuelve Adam.
     lr = [g["lr"] for g in opt.param_groups]
     opt.load_state_dict(copy.deepcopy(respaldo[1]))
     # El lr es del calendario, no de la corrida: restaurarlo deshacía un halving cruzado.
@@ -180,7 +180,7 @@ def main() -> None:
     p.add_argument("--eval-split", default=EVAL_SPLIT)
     p.add_argument("--eval-list", default=EVAL_LIST)
     p.add_argument("--channels", type=int, default=CHANNELS,
-                   help="1 para datos en gris (T1, QSM): cambia la primera conv y el conteo")
+                   help="1 para escala de grises o 3 para RGB")
     # Calendario del lr. Con los defaults la lista de hitos es la del StepLR del paper; adelantar
     # el primero y acortar el paso sirve para comprimir el tramo final, que rinde 19 h por 0.01 dB.
     p.add_argument("--lr-halve-every", type=int, default=LR_HALVE_EVERY)
@@ -238,7 +238,11 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=STEPS, help="número S de etapas desenrolladas")
     p.add_argument("--micro-batch", type=int, default=MICRO_BATCH,
                    help=f"parches simultáneos; debe dividir el lote efectivo de {BATCH_SIZE}")
+    p.add_argument("--poisson-prox", choices=["stable", "literal"],
+                   help="Proximal P-P. Por defecto usa la variante estable.")
     args = p.parse_args()
+    if args.poisson_prox and args.dataterm != "poisson":
+        p.error("--poisson-prox requiere --dataterm poisson")
     resumed = None
     if args.resume:
         allowed = {"--resume", "--out", "--iterations"}
@@ -325,6 +329,12 @@ def main() -> None:
     # --- MODELO -------------------------------------------------------------------------------
     # CAMBIO S/MICRO-BATCH: Construye la red con las etapas solicitadas.
     config = vnet_config(args.t_init, args.channels, dataterm=args.dataterm, steps=args.steps)
+    if args.dataterm == "poisson":
+        if resumed is not None:
+            variant = resumed["config"]["D"]["config"].get("prox_variant", "stable_exact_v1")
+        else:
+            variant = "literal_v1" if args.poisson_prox == "literal" else "stable_exact_v1"
+        config["D"]["config"]["prox_variant"] = variant
     if args.matched_peak_noise:
         config["noise_training"] = dict(protocol="matched_mse_v1", noise_type=args.noise_type, peak_min=args.poisson_peak_min,
                                         peak_max=args.poisson_peak_max, unit="patch", distribution=args.distribution,
@@ -841,13 +851,7 @@ if __name__ == "__main__":
 # extensión en `ddr.data.IMAGE_LOADERS`. `--channels 1` cambia sólo K1: 387 970 → 387 394
 # parámetros, los 32x2x3x3 = 576 pesos de los canales que sobran.
 # El ruido, de desviación sigma/255 sobre datos en [0, 1], se sortea y se suma en CPU con su propio
-# generador. T y λ se aprenden para esa escala, y por eso `datasets/cache_ldm100k.py` lleva cada
-# volumen de resonancia a [0, 1] por el percentil 99.5 de sus voxels positivos. Semillas: torch,
-# `--seed`; parches, `seed·100`, un generador por índice ajeno al worker; ruido, `seed·100 + 1`.
-# Con --sigma-max > 0 el ruido es ciego: cada parche sortea su sigma ~ U(--sigma-min, --sigma-max)
-# del mismo generador, antes que su ruido (`add_noise_ciego`, la misma función que el 3D). La
-# evaluación sigue a --sigma, en CBSD68 a 25. Con la bandera en 0 la rama nueva no corre y la
-# corrida es bit a bit la de antes (120 iteraciones en `referencia`, 2026-10-16).
+# generador (seed·100 + 1). Con --sigma-max > 0 se sortean primero los sigmas por parche.
 
 ---------------------------------------------------------------------------------------------------
 

@@ -2,9 +2,6 @@
 
 Agnóstico del dominio — trabaja con arreglos `[C, H, W]` en float32. Para otro dataset alcanza con
 registrar un cargador en `IMAGE_LOADERS` y ajustar `channels` / `noise_scale` en `train.py`.
-
-Ojo con la escala: `T` y `lambda` se aprenden *para* un rango de datos concreto. Entrenar en [0,1]
-y aplicar a datos en ppm sin normalizar es el problema que en `../tdv` obliga a calibrar `alpha`.
 """
 
 from __future__ import annotations
@@ -24,6 +21,7 @@ __all__ = [
     "load_image",
     "list_images",
     "add_noise",
+    "add_noise_ciego",
     "add_poisson_noise",
     "psnr",
 ]
@@ -97,6 +95,24 @@ def add_noise(y: torch.Tensor, sigma: float, generator=None, noise_scale: float 
     que es como lo reporta el paper. Se re-muestrea en cada iteración, nunca se precomputa."""
     noise = torch.randn(y.shape, generator=generator, dtype=y.dtype, device=y.device)
     return y + (sigma / noise_scale) * noise
+
+def add_noise_ciego(y: torch.Tensor, sigma_min: float, sigma_max: float, generator=None,
+                    noise_scale: float = 255.0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Ruido gaussiano con sigma ~ U(sigma_min, sigma_max) por muestra (eje 0), en las unidades de
+    `add_noise`. Devuelve `(ruidosa, sigmas)`.
+
+    Del mismo generador salen primero los sigmas y después el ruido: con `sigma_min == sigma_max`
+    el ruido NO es el de `add_noise` con ese sigma, porque el sorteo de los sigmas va antes.
+    """
+    if sigma_min > sigma_max:
+        raise ValueError(f"sigma_min {sigma_min} > sigma_max {sigma_max}")
+    n = y.shape[0]
+    u = torch.rand(n, generator=generator, dtype=y.dtype, device=y.device)
+    sigmas = sigma_min + (sigma_max - sigma_min) * u
+    noise = torch.randn(y.shape, generator=generator, dtype=y.dtype, device=y.device)
+    escala = (sigmas / noise_scale).view(n, *([1] * (y.ndim - 1)))
+    return y + escala * noise, sigmas
+
 
 def add_poisson_noise(y: torch.Tensor, peak: float = 100.0, generator= None):
     """
