@@ -9,6 +9,8 @@ wheels/
 # Virtual environments
 .venv
 
+docs/
+
 # Salidas de entrenamiento
 data/
 # Sin barra final a propósito: así cubre el directorio y también un symlink `runs -> <repo>/runs`,

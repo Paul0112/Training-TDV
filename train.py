@@ -17,6 +17,9 @@ import json
 import copy
 import math
 import os
+import shutil
+import sys
+import random
 import time
 from pathlib import Path
 
@@ -27,6 +30,8 @@ from torch.utils.data import DataLoader
 from ddr.data import ImageDataset2D, PatchDataset2D, add_noise, add_poisson_noise
 from ddr.data3d import add_noise_ciego
 from ddr.model import VNet2D
+from ddr.matched_noise import sample_peaks, add_matched_noise
+from ddr.training_state import atomic_save, rng_state, restore_rng, dataset_fingerprint
 from evaluate import evaluate_denoising
 
 # --- RECETA DEL PAPER (sec. 5.1) -------------------------------------------------------------
@@ -154,6 +159,10 @@ def main() -> None:
     p.add_argument("--out", required=True, help="directorio de salida")
     p.add_argument("--mode", choices=MODES, default="referencia")
     p.add_argument("--iterations", type=int, default=ITERACIONES_TANDA)
+    p.add_argument("--save-resume", action="store_true", help="Guardar resume.pth completo en cada evaluacion")
+    p.add_argument("--resume", help="Continuar desde resume.pth; recupera el protocolo guardado")
+    p.add_argument("--schedule-iterations", type=int, default=None,
+                   help="Horizonte del scheduler, por ejemplo 100000 aunque esta ejecucion termine a 50000")
     p.add_argument("--t-init", type=float, default=T_INIT)
     p.add_argument("--sigma", type=float, default=SIGMA,
                    help="sigma del ruido de entrenamiento y, siempre, el de la evaluación")
@@ -216,6 +225,11 @@ def main() -> None:
     p.add_argument("--poisson-peak-min", type=float, default=0.0,
                    help="> 0 sortea peak ~ LogUniform(min, max) por micro-lote")
     p.add_argument("--poisson-peak-max", type=float, default=0.0)
+    p.add_argument("--matched-peak-noise", action="store_true",
+                   help="peak loguniforme por parche; gaussiano emparejado por MSE o P-P con fidelidad adaptada")
+    p.add_argument("--variation", action="store_true", help="Variar peak Poisson o sigma gaussiano por parche")
+    p.add_argument("--distribution", choices=["uniform", "loguniform"], default=None)
+    p.add_argument("--noise-range", type=float, nargs=2, metavar=("MIN", "MAX"))
     # # #
     p.add_argument("--dataterm", choices=["denoise", "poisson"], default="denoise",
                    help="Término de fidelidad de datos: denoise (L2 gaussiano) o poisson")
@@ -225,6 +239,46 @@ def main() -> None:
     p.add_argument("--micro-batch", type=int, default=MICRO_BATCH,
                    help=f"parches simultáneos; debe dividir el lote efectivo de {BATCH_SIZE}")
     args = p.parse_args()
+    resumed = None
+    if args.resume:
+        allowed = {"--resume", "--out", "--iterations"}
+        if any(token.split("=")[0] not in allowed for token in sys.argv[1:] if token.startswith("--")):
+            p.error("Con --resume solo indicar --out y --iterations; el resto se recupera del checkpoint")
+        resume_path = Path(args.resume).resolve()
+        resumed = torch.load(resume_path, map_location="cpu", weights_only=False)
+        if resumed.get("format") != "tdv_resume_v1":
+            p.error("Se requiere resume.pth completo, no last.pth/best.pth")
+        destination, target = args.out, args.iterations
+        if not resumed["iteration"] < target <= resumed["metadata"]["schedule_iterations"]:
+            p.error("El destino debe superar la iteracion guardada y no exceder el horizonte planificado")
+        args = argparse.Namespace(**resumed["args"])
+        args.out, args.iterations, args.resume, args.save_resume = destination, target, str(resume_path), True
+        args.schedule_iterations = resumed["metadata"]["schedule_iterations"]
+    schedule_iterations = args.schedule_iterations if args.schedule_iterations is not None else args.iterations
+    if schedule_iterations < args.iterations:
+        p.error("--schedule-iterations debe ser >= --iterations")
+    if args.variation and resumed is None:
+        if args.noise_range is None or args.distribution is None:
+            p.error("--variation requiere --distribution y --noise-range MIN MAX")
+        low, high = args.noise_range
+        if not (math.isfinite(low) and math.isfinite(high) and 0 <= low <= high):
+            p.error("--noise-range requiere 0 <= MIN <= MAX < inf")
+        if (args.noise_type == "poisson" or args.distribution == "loguniform") and low <= 0:
+            p.error("Poisson y loguniform requieren MIN > 0")
+        if args.matched_peak_noise or args.poisson_peak_min != 0 or args.poisson_peak_max != 0 or args.sigma_min != 0 or args.sigma_max != 0:
+            p.error("No combinar --variation con los limites antiguos ni --matched-peak-noise")
+        if args.noise_type == "poisson":
+            args.matched_peak_noise = True
+            args.poisson_peak_min, args.poisson_peak_max = low, high
+        else:
+            if args.dataterm != "denoise":
+                p.error("Variacion gaussiana requiere --dataterm denoise")
+            args.sigma_min, args.sigma_max = low, high
+            if high <= 0:
+                p.error("El rango gaussiano debe tener MAX > 0")
+    elif resumed is None and (args.noise_range is not None or (args.distribution is not None and not args.matched_peak_noise)):
+        p.error("--distribution/--noise-range requieren --variation (o --distribution con --matched-peak-noise)")
+    args.distribution = args.distribution or "loguniform"
     if args.steps < 1:
         p.error("--steps debe ser positivo")
     if args.micro_batch < 1 or BATCH_SIZE % args.micro_batch:
@@ -238,14 +292,23 @@ def main() -> None:
     if args.poisson_peak_min != 0 or args.poisson_peak_max != 0:
         if not 0 < args.poisson_peak_min <= args.poisson_peak_max < math.inf:
             p.error("los límites de peak deben cumplir 0 < min <= max < inf")
-        if args.dataterm == "poisson":
+        if args.dataterm == "poisson" and not args.matched_peak_noise:
             p.error("P-P usa peak fijo y lambda sin escalado; deja ambos límites en 0")
+    if args.matched_peak_noise:
+        if not 0 < args.poisson_peak_min <= args.poisson_peak_max < math.inf:
+            p.error("--matched-peak-noise requiere limites de peak positivos")
+        if args.sigma_max != 0 or args.sigma_min != 0 or args.capturar_paso:
+            p.error("El ensayo emparejado no combina sigma uniforme ni --capturar-paso")
+        if args.noise_type == "gaussian" and args.dataterm != "denoise":
+            p.error("Ensayo emparejado gaussiano requiere fidelidad denoise")
 
     mode = MODES[args.mode]
     out = Path(args.out)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # --- BACKEND: semillas, determinismo y precisión de las operaciones fp32 -------------------
+    random.seed(args.seed)
+    np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     torch.backends.cudnn.benchmark = mode["benchmark"]
     if mode["deterministic"]:
@@ -262,10 +325,24 @@ def main() -> None:
     # --- MODELO -------------------------------------------------------------------------------
     # CAMBIO S/MICRO-BATCH: Construye la red con las etapas solicitadas.
     config = vnet_config(args.t_init, args.channels, dataterm=args.dataterm, steps=args.steps)
+    if args.matched_peak_noise:
+        config["noise_training"] = dict(protocol="matched_mse_v1", noise_type=args.noise_type, peak_min=args.poisson_peak_min,
+                                        peak_max=args.poisson_peak_max, unit="patch", distribution=args.distribution,
+                                        gaussian_sigma="255*sqrt(mean(clean)/peak)")
+        if args.dataterm == "poisson":
+            config["D"]["config"].update(peak_scaling="relative", peak_reference=args.poisson_peak)
+    elif args.variation and args.noise_type == "gaussian":
+        config["noise_training"] = dict(protocol="variable_sigma_v1", noise_type="gaussian",
+                                        sigma_min=args.sigma_min, sigma_max=args.sigma_max,
+                                        unit="patch", distribution=args.distribution)
     if args.noise_type == "poisson":
         config["observation"] = {"noise_type": "poisson", "peak": args.poisson_peak,
                                  "clip_noisy": False}
     model = VNet2D(config, efficient=args.checkpointing).to(device)
+    if resumed is not None:
+        if config != resumed["config"]:
+            p.error("La configuracion del modelo no coincide con el checkpoint")
+        model.load_state_dict(resumed["model"], strict=True)
     # Se compila el MÉTODO R.grad, no el módulo: `forward` no lo invoca nadie en el bucle, así que
     # compilar el módulo es un no-op silencioso. Compilar el método además deja el state_dict sin
     # prefijo `_orig_mod.`, de modo que el checkpoint sigue siendo intercambiable con los oficiales.
@@ -277,7 +354,11 @@ def main() -> None:
         channels=args.channels, length=args.iterations * BATCH_SIZE, seed=args.seed * 100,
     )
     # CAMBIO S/MICRO-BATCH: El cargador entrega un microlote por vez.
+    first_patch = resumed["next_patch_index"] if resumed is not None else 0
+    if resumed is not None and first_patch != resumed["iteration"] * BATCH_SIZE:
+        p.error("El indice de parche no corresponde a la iteracion y batch efectivo")
     loader = DataLoader(train_set, batch_size=args.micro_batch, shuffle=False, drop_last=True,
+                        **({"sampler": range(first_patch, len(train_set))} if resumed is not None else {}),
                         num_workers=16, pin_memory=(device.type == "cuda"),
                         persistent_workers=True, prefetch_factor=4)
     names = [l.strip() for l in Path(args.eval_list).read_text().splitlines() if l.strip()]
@@ -290,13 +371,37 @@ def main() -> None:
     # Hitos explícitos en vez de StepLR: con los defaults la lista es 25k/50k/75k/100k y el lr
     # vale lo mismo iteración por iteración, pero así el primer halving se puede adelantar.
     primero = args.lr_halve_start or args.lr_halve_every
-    hitos = list(range(primero, args.iterations + 1, args.lr_halve_every))
+    hitos = list(range(primero, schedule_iterations + 1, args.lr_halve_every))
     if args.lr_halvings:
         hitos = hitos[:args.lr_halvings]
     sched = torch.optim.lr_scheduler.MultiStepLR(opt, milestones=hitos, gamma=0.5)
+    if resumed is not None:
+        opt.load_state_dict(resumed["optimizer"])
+        sched.load_state_dict(resumed["scheduler"])
 
     #noise_gen = torch.Generator(device="cpu").manual_seed(args.seed * 100 + 1)
     noise_gen = torch.Generator(device=device).manual_seed(args.seed * 100 + 1)
+    peak_gen = torch.Generator(device="cpu").manual_seed(args.seed * 100 + 2)
+    resume_metadata = None
+    if args.save_resume:
+        resume_metadata = dict(
+            train_fingerprint=dataset_fingerprint(train_set),
+            eval_fingerprint=dataset_fingerprint(eval_set),
+            eval_names=[str(path) for path in eval_set.files],
+            patch_size=PATCH_SIZE, batch_size=BATCH_SIZE, micro_batch=args.micro_batch,
+            patch_seed=train_set.seed, patch_augment=train_set.augment,
+            lr=LR, betas=BETAS, data_range=DATA_RANGE, noise_scale=NOISE_SCALE,
+            torch_version=str(torch.__version__), numpy_version=np.__version__,
+            cuda_version=torch.version.cuda, cudnn_version=torch.backends.cudnn.version(),
+            device=str(device), device_name=torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+            mode=dict(mode), deterministic=torch.are_deterministic_algorithms_enabled(),
+            deterministic_warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+            cublas_workspace_config=os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+            schedule_iterations=schedule_iterations)
+        if resumed is not None:
+            differences = [key for key in resume_metadata if resume_metadata[key] != resumed["metadata"].get(key)]
+            if differences:
+                p.error("Reanudacion incompatible; cambiaron: " + ", ".join(differences))
 
     mide_amp = math.isfinite(args.guard_amp)
 
@@ -323,6 +428,17 @@ def main() -> None:
     respaldo, it_respaldo, rebobinados, limpias = None, 0, 0, 0
     # Las seis primeras columnas no se mueven de lugar: ocho `scripts/` las leen por posición.
     traza = np.zeros((args.iterations, 10), dtype=np.float64)
+    start_iteration = 1
+    elapsed_before = 0.
+    if resumed is not None:
+        history, best_psnr = resumed["history"], resumed["best_psnr"]
+        max_grad = resumed["max_grad"]
+        guard = resumed["guard"]
+        escala, rechazos, seguidos, max_seguidos = (guard[k] for k in ("escala", "rechazos", "seguidos", "max_seguidos"))
+        respaldo, it_respaldo, rebobinados, limpias = (guard[k] for k in ("respaldo", "it_respaldo", "rebobinados", "limpias"))
+        traza[:resumed["iteration"]] = resumed["traza"]
+        start_iteration = resumed["iteration"] + 1
+        elapsed_before = resumed["elapsed_seconds"]
     # loss T dT lambda dlambda |g| centro amp rechazado rebobinado
     # La 7 es `amp` igual que en las trazas de 30 columnas de `scripts/measure_traza_adjunta.py`,
     # así que `traza[:, 7]` significa lo mismo en los dos formatos.
@@ -342,14 +458,39 @@ def main() -> None:
                 fila["grad_" + nombre] = dict(norma=g.norm().item(), max_abs=g.abs().amax().item())
             t.register_hook(guardar)
     ruta_debug = out / "diagnostico.jsonl"
-    ruta_debug.touch(exist_ok=False)
+    if resumed is None:
+        ruta_debug.touch(exist_ok=False)
+    else:
+        source = Path(args.resume).parent
+        original_debug = source / "diagnostico.jsonl"
+        if not original_debug.is_file():
+            p.error("Conservar diagnostico.jsonl junto a resume.pth")
+        # El checkpoint puede preceder al final del log si hubo una interrupcion.
+        if source.resolve() != out.resolve():
+            if ruta_debug.exists():
+                p.error("La carpeta destino ya contiene diagnostico.jsonl")
+            shutil.copyfile(original_debug, ruta_debug)
+            for name in ("best.pth", "evento_paso.pth"):
+                if (source / name).is_file():
+                    shutil.copyfile(source / name, out / name)
+        with ruta_debug.open("rb+") as stream:
+            for _ in range(resumed["iteration"]):
+                if not stream.readline():
+                    p.error("El diagnostico es mas corto que el checkpoint")
+            stream.truncate()
     # DEBUG-13
     control_previo = None
     mayor_amplificacion = 1.0
+    if resumed is not None:
+        control_previo = resumed["diagnostics"]["control_previo"]
+        mayor_amplificacion = resumed["diagnostics"]["mayor_amplificacion"]
     ruta_evento = out / "evento_paso.pth"
     lotes = iter(loader)
+    if resumed is not None:
+        restore_rng(resumed["rng"], noise_gen, peak_gen)
+        print(f"Reanudado: siguiente iteracion {start_iteration}, siguiente parche {first_patch}", flush=True)
 
-    for it in range(1, args.iterations + 1):
+    for it in range(start_iteration, args.iterations + 1):
         # Los micro-lotes se acumulan antes del paso: el batch efectivo es BATCH_SIZE y el
         # gradiente es el mismo que procesándolo entero, porque ninguna capa acopla muestras.
         opt.zero_grad(set_to_none=True)
@@ -365,7 +506,11 @@ def main() -> None:
             lote = next(lotes)
             clean = lote.to(device, non_blocking=True)
 
-            if args.noise_type == 'poisson':
+            if args.matched_peak_noise:
+                current_peak = sample_peaks(clean.shape[0], args.poisson_peak_min,
+                                            args.poisson_peak_max, peak_gen, device, args.distribution)
+                noisy, matched_sigma = add_matched_noise(clean, current_peak, args.noise_type, noise_gen)
+            elif args.noise_type == 'poisson':
                 if args.poisson_peak_max > 0:
                     # peaks randoms
                     u = float(torch.rand(1, device=device, generator=noise_gen).item())
@@ -376,6 +521,11 @@ def main() -> None:
                     current_peak = args.poisson_peak
                 noisy = add_poisson_noise(clean, peak=current_peak, generator=noise_gen)
 
+            elif args.variation and args.noise_type == "gaussian":
+                sigmas = sample_peaks(clean.shape[0], args.sigma_min, args.sigma_max,
+                                      peak_gen, device, args.distribution)
+                noisy = clean + (sigmas / NOISE_SCALE) * torch.randn(
+                    clean.shape, device=device, dtype=clean.dtype, generator=noise_gen)
             elif args.sigma_max > 0:
                 noisy = add_noise_ciego(clean, args.sigma_min, args.sigma_max, noise_gen, NOISE_SCALE)[0]
             else:
@@ -387,6 +537,9 @@ def main() -> None:
             etapas = []
             micros.append(dict(clean=resumen(clean), noisy=resumen(noisy), etapas=etapas,
                                mse_ruido=(noisy - clean).square().mean().item()))
+            if args.matched_peak_noise:
+                micros[-1].update(peaks=current_peak.flatten().tolist(),
+                                  sigmas_equivalentes=matched_sigma.flatten().tolist())
             model.D.observe = observar
             if mide_amp:
                 noisy.requires_grad_(True)
@@ -502,7 +655,7 @@ def main() -> None:
             # denoising sano; >1 es sobre-corregir, y muy por encima es que la red amplifica.
             with torch.no_grad():
                 corr = ((states[-1] - states[0]).norm() / (noisy - clean).norm()).item()
-            eta = (time.time() - t0) / it * (args.iterations - it) / 3600
+            eta = (time.time() - t0) / (it - start_iteration + 1) * (args.iterations - it) / 3600
             print(f"[{it:6d}/{args.iterations}] loss={perdida.item():8.3f} "
                   f"lr={sched.get_last_lr()[0]:.2e} "
                   f"T={model.T.item():.5f} lambda={model.lmbda.item():.5f} "
@@ -530,9 +683,28 @@ def main() -> None:
                 torch.save(payload, out / "best.pth")
             print(f"    eval PSNR={dB:.3f} dB ({report['num_images']} imgs)"
                   + ("  *mejor*" if dB == best_psnr else ""), flush=True)
+            if args.save_resume:
+                # Frontera de iteracion: Adam/scheduler/proyeccion/proteccion y evaluacion completos.
+                # Los parches dependen solo de (seed, indice); no se reanudan las colas prefetched.
+                complete = dict(
+                    format="tdv_resume_v1", config=config, model=model.state_dict(),
+                    optimizer=opt.state_dict(), scheduler=sched.state_dict(),
+                    iteration=it, next_patch_index=it * BATCH_SIZE,
+                    args=dict(vars(args)), metadata=resume_metadata,
+                    rng=rng_state(noise_gen, peak_gen),
+                    guard=dict(escala=escala, rechazos=rechazos, seguidos=seguidos,
+                               max_seguidos=max_seguidos, respaldo=respaldo,
+                               it_respaldo=it_respaldo, rebobinados=rebobinados, limpias=limpias),
+                    history=history, best_psnr=best_psnr, max_grad=max_grad,
+                    traza=traza[:it].copy(), psnr=dB,
+                    diagnostics=dict(control_previo=control_previo,
+                                     mayor_amplificacion=mayor_amplificacion),
+                    elapsed_seconds=elapsed_before + time.time() - t0,
+                    cuda_peak_bytes=torch.cuda.max_memory_allocated() if device.type == "cuda" else 0)
+                atomic_save(complete, out / "resume.pth")
 
     peak = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0
-    horas = (time.time() - t0) / 3600
+    horas = (elapsed_before + time.time() - t0) / 3600
     # El estado se escribe, no se deduce: contar filas de traza confunde «terminó» con «la
     # mataron», y `scripts/veredicto_precision.py` leería una corrida muerta como censurada viva.
     (out / "estado.json").write_text(json.dumps({
@@ -698,7 +870,8 @@ if __name__ == "__main__":
 #   history.json   una entrada por evaluación: iteration, psnr, T, lambda.
 #   traza.npy      float64, una fila por iteración y diez columnas (abajo). Se reescribe en cada
 #                  evaluación: una corrida cortada pierde lo posterior a la última.
-#   last.pth       la última evaluación; best.pth, la de mejor PSNR. train.py no reanuda.
+#   last.pth       la última evaluación; best.pth, la de mejor PSNR.
+#   resume.pth     estado completo opt-in; --resume recupera el protocolo y la siguiente iteracion.
 #                  Claves: config (la de `vnet_config`), model, iteration, psnr, optimizer.
 #   estado.json    sólo al terminar: terminada, iteraciones_pedidas, iteraciones_hechas,
 #                  mejor_psnr, psnr_final, rechazos, max_seguidos, rebobinados, horas, vram_pico_gb.

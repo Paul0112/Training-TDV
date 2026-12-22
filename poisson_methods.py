@@ -53,6 +53,8 @@ def denoise_anscombe(z, peak, vn, unbiased=True, sigma_ref=25.0):
 
     sigma = 255.0 / delta
     scale = sigma_ref / sigma
+    if getattr(vn, "noise_training", {}).get("noise_type") == "gaussian":
+        scale = 1.0  # El modelo emparejado se entreno directamente a distintos sigmas.
     model_input = z_tensor * scale
     restored = vn(model_input, model_input)[-1] / scale
     x = restored[0].cpu().numpy().transpose(1, 2, 0)

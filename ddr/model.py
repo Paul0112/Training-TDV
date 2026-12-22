@@ -17,6 +17,7 @@ dimensiones, ni el prox ni `T` ni `lambda` ni `project_`.
 from __future__ import annotations
 
 from typing import Any
+import math
 
 import torch
 import torch.utils.checkpoint as cp
@@ -51,6 +52,9 @@ class PoissonDenoiseDataterm(torch.nn.Module):
 
     def __init__(self, config: dict | None = None) -> None:
         super().__init__()
+        self.prox_variant = (config or {}).get("prox_variant", "stable_exact_v1")
+        if self.prox_variant not in ("stable_exact_v1", "literal_v1"):
+            raise ValueError(f"Variante proximal desconocida: {self.prox_variant}")
 
     def energy(self, x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
         x_s = torch.clamp(x, min=1e-6)
@@ -62,6 +66,9 @@ class PoissonDenoiseDataterm(torch.nn.Module):
             self.observe("v", x)
         b = x - tau
         d = b.square() + 4.0 * tau * z
+        if self.prox_variant == "literal_v1":
+            # Ablacion numerica: sin racionalizacion ni tratamiento de ceros.
+            return 0.5 * (b + torch.sqrt(d))
 
         # casos borde
         positive = d > 0
@@ -89,6 +96,7 @@ class VNet2D(torch.nn.Module):
         super().__init__()
 
         self.efficient = efficient
+        self.noise_training = config.get("noise_training", {})
         self.S: int = config["S"]
 
         for name, mode, spec in (
@@ -108,6 +116,13 @@ class VNet2D(torch.nn.Module):
         else:
             self.D = L2DenoiseDataterm(config["D"].get("config"))
         self.use_prox: bool = config["D"]["config"]["use_prox"]
+        dc = config["D"]["config"]
+        self.peak_scaling = dc.get("peak_scaling", "none")
+        self.peak_reference = float(dc.get("peak_reference", 50.0))
+        if self.peak_scaling not in ("none", "relative") or not math.isfinite(self.peak_reference) or self.peak_reference <= 0:
+            raise ValueError("Configuracion de escalado por peak invalida")
+        if self.peak_scaling == "relative" and d_type != "poisson":
+            raise ValueError("El escalado relativo requiere fidelidad Poisson")
 
     @staticmethod
     def _scalar(mode: str, spec: dict[str, float]):
@@ -127,13 +142,22 @@ class VNet2D(torch.nn.Module):
         """Devuelve todos los estados `[x_0, ..., x_S]` apilados en la dimensión 0.
 
         La pérdida se evalúa sólo en `x_S`; los intermedios sirven para diagnóstico.
-        `peak` se conserva por compatibilidad de llamadas; lambda absorbe su escala fija.
+        Checkpoints relative usan peak/peak_reference; los antiguos conservan lambda fija.
         """
         x_all = x.new_empty((self.S + 1, *x.shape))
         x_all[0] = x
         tau = self.T / self.S
 
         tau_D = self.lmbda / self.S
+        if self.peak_scaling == "relative":
+            if peak is None:
+                raise ValueError("Este checkpoint requiere peak en cada forward")
+            peaks = torch.as_tensor(peak, device=x.device, dtype=x.dtype)
+            if peaks.ndim == 1:
+                peaks = peaks.reshape(-1, *([1] * (x.ndim - 1)))
+            if not torch.isfinite(peaks).all() or (peaks <= 0).any():
+                raise ValueError("peak debe ser positivo y finito")
+            tau_D = tau_D * (peaks / self.peak_reference)
 
         for s in range(1, self.S + 1):
             x = x.contiguous()
