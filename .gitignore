@@ -56,10 +56,14 @@ datasets/ldm100k3d/*
 !datasets/ldm100k3d/README.md
 
 # Herramientas de la construcción del entrenador (mediciones, veredictos, hooks): quedan locales.
-scripts/
+#scripts/
 
 # PDFs de papers: pesados (~67 MB). Se versionan solo las notas destiladas.
-docs/papers/*.pdf
+#docs/papers/*.pdf
+
+## 
+docs/mediciones/
+docs/temp/
 
 # Cachés
 .pytest_cache/
